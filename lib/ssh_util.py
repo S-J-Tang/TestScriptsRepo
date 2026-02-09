@@ -31,7 +31,7 @@ def get_ssh_session(target:dict):
         pass
     return connected, ssh
 
-def push_file(target: dict, file_path: str, remote_dir: str = "/tmp/pldm_images", retries=3, delay=2):
+def push_file(target: dict, file_path: str, remote_dir: str = "/tmp", retries=3, delay=2):
     """
     Uploads a file to the specified remote directory on the target BMC.
     Ensures remote directory exists and retries on failure.
