@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Script version, bump it on every release (see release note)
+SCRIPT_VERSION="v01"
+
 # Usage variable define and assign
 bus_type=$1
 total_loop_time=$2
@@ -68,6 +71,7 @@ trap cleanup EXIT
 
 function help()
 {
+  printf "${Info}F0P Ingrid bus stress ${SCRIPT_VERSION}${NoColor}\n"
   printf "${Info}Usage: $1 [i2c|i3c] [loop time] [slot_id]${NoColor}\n"
   printf "EX: $1 i2c 1 3\n"
   printf "    $1 i3c 1 3\n"
@@ -164,10 +168,10 @@ function log_message() {
   printf '%b\n' "${message}" | tee >(sed $'s/\033[[][^A-Za-z]*m//g' >> "$result_file")
 }
 
-# Convert an 8-bit wire address to a 7-bit address string for logging
-function addr_7bit()
+# Format an 8-bit wire address for logging as "7-bit(8-bit)", e.g. 0x40 -> "0x20(0x40)"
+function addr_fmt()
 {
-  printf '0x%02X' $(( $1 >> 1 ))
+  printf '0x%02X(0x%02X)' $(( $1 >> 1 )) $(( $1 ))
 }
 
 function wrapper()
@@ -185,9 +189,9 @@ function wrapper()
     loop_count=$(($loop_count + 1))
   done
   if [[ $ret -eq 0 ]]; then
-    log_message "Bus $2 $6 address $(addr_7bit $3) Success"
+    log_message "Bus $2 $6 address $(addr_fmt $3) Success"
   else
-    log_message "${Warning}Bus $2 $6 address $(addr_7bit $3) Failed at unit test loop $loop_count${NoColor}"
+    log_message "${Warning}Bus $2 $6 address $(addr_fmt $3) Failed at unit test loop $loop_count${NoColor}"
     stress_fail_flag=1
   fi
   return $ret
@@ -229,7 +233,7 @@ function i2c_mux_vr_read()
   local register=$4
 
   if ! i2c_master_read "$wire_bus" 0xE6 0x00 "$channel"; then
-    log_message "${Warning}U773 mux(0x73) select failed, channel ${channel}.${NoColor}"
+    log_message "${Warning}U773 mux 0x73(0xE6) select failed, channel ${channel}.${NoColor}"
     return 1
   fi
   i2c_master_read "$wire_bus" "$vr_address" 0x01 "$register"
@@ -276,6 +280,17 @@ function clk_path_select()
     u618) set_mmc_gpio $GPIO_MMC_U684_OE 1 "MMC_U684_OE" || return 1 ;;
     u86) set_mmc_gpio $GPIO_EN_MMC_CLKGEN_SW_R 1 "EN_MMC_CLKGEN_SW_R" || return 1 ;;
   esac
+  return 0
+}
+
+# Close both clock paths after a group is done; a failed close fails the stress
+function clk_path_close()
+{
+  if ! clk_path_select none; then
+    log_message "${Warning}Close clock paths failed.${NoColor}"
+    stress_fail_flag=1
+    return 1
+  fi
   return 0
 }
 
@@ -353,24 +368,20 @@ function get_board_rev_id()
   local ret=""
   local completion_code=""
   local rev_id_tmp=""
+  local rev_id=0
+  # U753 PCA6416A Input Port 0 bit[6:4], same as sb-in board_rev_id_name[]
+  local stage_name=(POC1 POC2 EVT1 EVT2 DVT PVT MP TBD)
 
   while [ $retry -lt $i2c_retry_time ]; do
     ret=$(pldmtool raw -m $eid -d 0x80 0x3f 0x01 0x15 0xa0 0x00 0x18 0x52 1 0x42 0x01 0x00 2>/dev/null | grep 'Rx:')
     if [[ $? -eq 0 && -n "$ret" ]]; then
       completion_code=$(echo "$ret" | awk '{print $12}')
       rev_id_tmp=$(echo "$ret" | awk '{print $13}')
-      if [[ $completion_code == 00 ]]; then
+      if [[ $completion_code == 00 && -n "$rev_id_tmp" ]]; then
+        # bit[6:4] is 3 bits, so rev_id is always 0~7
         rev_id=$(( (16#$rev_id_tmp >> 4) & 0x07 ))
-        case $rev_id in
-          0|1|2|3|4|5|6|7)
-            log_message "The board stage id is ${rev_id}"
-            return 0
-            ;;
-          *)
-            log_message "${Error}Unable to determine board board rev id, received board_rev_id: ${rev_id}.${NoColor}"
-            return 1
-            ;;
-        esac
+        log_message "The board stage is ${stage_name[$rev_id]} (${rev_id})"
+        return 0
       fi
     fi
     retry=$((retry+1))
@@ -457,27 +468,28 @@ function get_tmp_type()
   return 0
 }
 
+# CPLD 0x38 bit[7]: MMC_PWR_EN (1: power on), same register as sb-in CPLD_OFFSET_MMC_PWR_EN
 function check_power_on()
 {
   local retry=0
   local ret=""
   local completion_code=""
-  local is_power_on=""
+  local pwr_en_reg=""
 
   while [ $retry -lt $i2c_retry_time ]; do
-    ret=$(pldmtool raw -m $eid -d 0x80 0x3f 0x01 0x15 0xa0 0x00 0x18 0x52 21 0x4c 0x01 0x07 2>/dev/null | grep 'Rx:')
+    ret=$(pldmtool raw -m $eid -d 0x80 0x3f 0x01 0x15 0xa0 0x00 0x18 0x52 21 0x4c 0x01 0x38 2>/dev/null | grep 'Rx:')
     if [[ $? -eq 0 && -n "$ret" ]]; then
       completion_code=$(echo "$ret" | awk '{print $12}')
-      is_power_on=$(echo "$ret" | awk '{print $13}')
-      if [[ $completion_code != 00 ]]; then
-        log_message "${Error}power on fail, completion code: ${completion_code}.${NoColor}"
-        return 1
+      pwr_en_reg=$(echo "$ret" | awk '{print $13}')
+      if [[ $completion_code == 00 && -n "$pwr_en_reg" ]]; then
+        if (( (16#$pwr_en_reg & 0x80) == 0 )); then
+          log_message "${Error}The system is not power on (CPLD 0x38: 0x${pwr_en_reg}), please power on the system before stress.${NoColor}"
+          return 1
+        fi
+        log_message "The system is power on (CPLD 0x38: 0x${pwr_en_reg})"
+        return 0
       fi
-      #if [[ $is_power_on -gt 80 ]]; then
-      #  log_message "${Error}The system is not power on, please power on the system before stress.${NoColor}"
-      #  return 1
-      #fi
-      return 0
+      log_message "${Warning}Read power status failed, completion code: ${completion_code}${NoColor}"
     fi
     retry=$((retry + 1))
     sleep 1
@@ -509,7 +521,7 @@ main() {
 
   # Script start
 
-  log_message "${Info}=============== F0P INGRID ${bus_type} stress start ===============${NoColor}"
+  log_message "${Info}=============== F0P INGRID ${bus_type} stress ${SCRIPT_VERSION} start ===============${NoColor}"
   if ! set_sensor_polling 0x00; then
     log_message "${Error}Failed to stop BIC sensor polling, check MMC FW supports PLDM OEM 0x04.${NoColor}"
     return 1
@@ -519,10 +531,10 @@ main() {
   log_message "Stop BIC sensor polling...."
 
   check_power_on
-  #if [ $? -ne 0 ]; then
-  #  log_message "${Error}check_power_on failed.${NoColor}"
-  #  return 1
-  #fi
+  if [ $? -ne 0 ]; then
+    log_message "${Error}check_power_on failed.${NoColor}"
+    return 1
+  fi
   get_board_type
   if [ $? -ne 0 ]; then
     log_message "${Error}get_board_type failed.${NoColor}"
@@ -555,7 +567,7 @@ main() {
     log_message "${Info}=============== LOOP: $(($current_loop + 1)) ===============${NoColor}"
     current_loop=$((current_loop + 1))
 
-    # Addresses passed to the PLDM I2C command are 8-bit wire addresses; the log prints 7-bit.
+    # Addresses passed to the PLDM I2C command are 8-bit wire addresses; the log prints 7-bit(8-bit).
     log_message "============= [Bus 1A] ==========="
     wrapper i2c_master_read 1 0x40 0x01 0x00 "U641_PCA6416"
     wrapper i2c_master_read 1 0x42 0x01 0x00 "U753_PCA6416"
@@ -605,7 +617,8 @@ main() {
     esac
 
     log_message "============= [Bus 3A] ==========="
-    wrapper i2c_master_read 3 0x12 0x01 0x00 "U86_100M_CLK_GEN"
+    # U86 and U618 EEPROMs both answer 0x50 on bus 3: open one path, test its
+    # CLK GEN + EEPROM, close it, then open the next one.
     # U618 path: MMC_U684_OE high -> U618 CLK GEN and its EEPROM (M24256, 2-byte offset)
     if clk_path_select u618; then
       wrapper i2c_master_read 3 0x10 0x01 0x00 "U618_312_5M_CLK_GEN"
@@ -614,18 +627,16 @@ main() {
       log_message "${Warning}Open U618 clock path failed; skipping U618 and its EEPROM.${NoColor}"
       stress_fail_flag=1
     fi
-    # U86 path: EN_MMC_CLKGEN_SW_R high -> U86 EEPROM (M24C16, 1-byte offset)
-    #           and U200045 EEPROM on bus 2 (EVB only)
+    clk_path_close
+    # U86 path: EN_MMC_CLKGEN_SW_R high -> U86 CLK GEN and its EEPROM (M24C16, 1-byte offset)
     if clk_path_select u86; then
+      wrapper i2c_master_read 3 0x12 0x01 0x00 "U86_100M_CLK_GEN"
       wrapper i2c_master_read 3 0xA0 0x04 0x00 "U86_CLK_FW_EEPROM"
-      if [[ $board_type == 11 ]]; then
-        wrapper i2c_master_read 2 0xA0 0x04 0x00 "U200046_CLK_FW_EEPROM"
-      fi
     else
-      log_message "${Warning}Open U86 clock path failed; skipping U86 EEPROM.${NoColor}"
+      log_message "${Warning}Open U86 clock path failed; skipping U86 and its EEPROM.${NoColor}"
       stress_fail_flag=1
     fi
-    clk_path_select none
+    clk_path_close
     wrapper i2c_master_read 3 0xCA 0x01 0x00 "U712_100M_CLK_BUFFER"
     wrapper i2c_master_read 3 0xDE 0x01 0x00 "U88_100M_CLK_BUFFER"
     case "$tmp_type" in
@@ -660,6 +671,9 @@ main() {
     esac
 
     log_message "============= [Bus 8A / 9A] ==========="
+    # U773 ZORA VR mux itself: write control 0x00 (all channels off) then read it back.
+    # Each PU7/PU8/PU9 read below selects its own channel again.
+    wrapper i2c_master_read 9 0xE6 0x01 0x00 "U773_ZORA_VR_MUX"
     case "$vr_vendor_type" in
       0)
         wrapper i2c_master_read 8 0xD0 0x01 0x00 "PU10_ZORA00_VR"
@@ -701,7 +715,17 @@ main() {
       wrapper i2c_master_read 2 0x40 0x01 0x00 "U200146_TCAL6408"
       wrapper i2c_master_read 2 0x42 0x01 0x00 "U200120_TCAL6408"
       wrapper i2c_master_read 2 0x44 0x01 0x00 "U200060_TCAL6408"
-      wrapper i2c_master_read 2 0x12 0x01 0x00 "U200045_100M_CLK_GEN"
+
+      log_message "============= [EVB only: Bus 2A CLK] ==========="
+      # U200045 shares the EN_MMC_CLKGEN_SW_R switch with U86 (sb-in CLK_PATH_U86)
+      if clk_path_select u86; then
+        wrapper i2c_master_read 2 0x12 0x01 0x00 "U200045_100M_CLK_GEN"
+        wrapper i2c_master_read 2 0xA0 0x04 0x00 "U200046_CLK_FW_EEPROM"
+      else
+        log_message "${Warning}Open U200045 clock path failed; skipping U200045 and its EEPROM.${NoColor}"
+        stress_fail_flag=1
+      fi
+      clk_path_close
     fi
   done
 

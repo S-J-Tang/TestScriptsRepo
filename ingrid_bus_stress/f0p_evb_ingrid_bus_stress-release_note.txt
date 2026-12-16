@@ -1,0 +1,41 @@
+###########################################################################
+        README For F0P Ingrid BUS Stress
+###########################################################################
+This document describes how to stress the I2C/I3C bus of the Bridge IC (MMC)
+on the F0P Ingrid switch board.
+The script runs in the OpenBMC shell.
+
+Release date:
+    2026/12/16
+Version:
+    v01
+
+Usage:
+    ./f0p_evb_ingrid_bus_stress.sh [i2c|i3c] [loop time] [slot number(1-4)]
+
+    i2c|i3c      : the BMC-to-MMC MCTP path used to send the commands
+    loop time    : positive integer, see Note 1
+    slot number  : 1-based slot of the Ingrid board under test (1-4)
+
+Example:
+    chmod +x f0p_evb_ingrid_bus_stress.sh
+    ./f0p_evb_ingrid_bus_stress.sh i2c 1 3
+    ./f0p_evb_ingrid_bus_stress.sh i3c 1 3
+
+Note:
+    1. The real stress count is [loop time] x 10:
+       with loop time 1, each device is accessed 10 times.
+    2. Run it on an F0P EVB or Ingrid board.
+    3. The system must be powered on.
+    4. Make the script executable with chmod before running it.
+
+Feature:
+    1. Initialize the F0P Ingrid I2C/I3C stress test tool.
+    2. Auto-detect board type, stage, VR vendor and thermal sensor.
+    3. Stop MMC sensor polling during the stress.
+    4. Test the U618 / U86 clock paths one at a time.
+    5. Add the U773 ZORA VR mux to the test.
+    6. Print device addresses as 7-bit(8-bit).
+
+Version Compatibility:
+    - MMC: 2026.50.01
