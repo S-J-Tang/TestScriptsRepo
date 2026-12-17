@@ -468,34 +468,49 @@ function get_tmp_type()
   return 0
 }
 
-# CPLD 0x38 bit[7]: MMC_PWR_EN (1: power on), same register as sb-in CPLD_OFFSET_MMC_PWR_EN
+# CPLD 0x38 bit[7]: MMC_PWR_EN (1: power on), same register as sb-in CPLD_OFFSET_MMC_PWR_EN.
+# Write 0x80 like sb-in astrid_power_set_and_check(1), then wait for the power sequence.
+# MMC_PWR_EN has no effect while the CPLD is in 1-step mode.
+function power_on()
+{
+  log_message "Power on the system (write CPLD 0x38 = 0x80)...."
+  if ! i2c_master_read 21 0x4c 0x00 "0x38 0x80"; then
+    log_message "${Error}Write CPLD 0x38 failed, completion code: ${completion_code}${NoColor}"
+    return 1
+  fi
+  sleep 2
+  return 0
+}
+
+# CPLD 0x00 bit[4]: FM_P3V3_CLK_EN, set once the power sequence has turned on the clock rail.
+# A 0 may mean the sequence is still running, so keep polling before reporting power off.
 function check_power_on()
 {
   local retry=0
   local ret=""
   local completion_code=""
-  local pwr_en_reg=""
+  local pwr_reg=""
 
   while [ $retry -lt $i2c_retry_time ]; do
-    ret=$(pldmtool raw -m $eid -d 0x80 0x3f 0x01 0x15 0xa0 0x00 0x18 0x52 21 0x4c 0x01 0x38 2>/dev/null | grep 'Rx:')
+    ret=$(pldmtool raw -m $eid -d 0x80 0x3f 0x01 0x15 0xa0 0x00 0x18 0x52 21 0x4c 0x01 0x00 2>/dev/null | grep 'Rx:')
     if [[ $? -eq 0 && -n "$ret" ]]; then
       completion_code=$(echo "$ret" | awk '{print $12}')
-      pwr_en_reg=$(echo "$ret" | awk '{print $13}')
-      if [[ $completion_code == 00 && -n "$pwr_en_reg" ]]; then
-        if (( (16#$pwr_en_reg & 0x80) == 0 )); then
-          log_message "${Error}The system is not power on (CPLD 0x38: 0x${pwr_en_reg}), please power on the system before stress.${NoColor}"
-          return 1
+      pwr_reg=$(echo "$ret" | awk '{print $13}')
+      if [[ $completion_code == 00 && -n "$pwr_reg" ]]; then
+        if (( (16#$pwr_reg & 0x10) != 0 )); then
+          log_message "The system is power on (CPLD 0x00: 0x${pwr_reg})"
+          return 0
         fi
-        log_message "The system is power on (CPLD 0x38: 0x${pwr_en_reg})"
-        return 0
+        log_message "${Warning}FM_P3V3_CLK_EN is not on yet (CPLD 0x00: 0x${pwr_reg})${NoColor}"
+      else
+        log_message "${Warning}Read power status failed, completion code: ${completion_code}${NoColor}"
       fi
-      log_message "${Warning}Read power status failed, completion code: ${completion_code}${NoColor}"
     fi
     retry=$((retry + 1))
     sleep 1
   done
 
-  log_message "${Error}Failed to get power status after $i2c_retry_time attempts.${NoColor}"
+  log_message "${Error}The system is not power on (CPLD 0x00: 0x${pwr_reg}), power on failed (check CPLD 1-step mode).${NoColor}"
   return 1
 }
 
@@ -504,6 +519,8 @@ main() {
   if [ $# -ne 3 ];then
   help $0
   fi
+
+  log_message "${Info}F0P Ingrid bus stress script ${SCRIPT_VERSION}${NoColor}"
 
   if [[ "$bus_type" != "i2c" && "$bus_type" != "i3c" ]]; then
     log_message "${Error}Bus type must be 'i2c' or 'i3c'.${NoColor}"
@@ -521,7 +538,7 @@ main() {
 
   # Script start
 
-  log_message "${Info}=============== F0P INGRID ${bus_type} stress ${SCRIPT_VERSION} start ===============${NoColor}"
+  log_message "${Info}=============== F0P INGRID ${bus_type} stress start ===============${NoColor}"
   if ! set_sensor_polling 0x00; then
     log_message "${Error}Failed to stop BIC sensor polling, check MMC FW supports PLDM OEM 0x04.${NoColor}"
     return 1
@@ -530,6 +547,10 @@ main() {
   sleep 2s
   log_message "Stop BIC sensor polling...."
 
+  if ! power_on; then
+    log_message "${Error}power_on failed.${NoColor}"
+    return 1
+  fi
   check_power_on
   if [ $? -ne 0 ]; then
     log_message "${Error}check_power_on failed.${NoColor}"

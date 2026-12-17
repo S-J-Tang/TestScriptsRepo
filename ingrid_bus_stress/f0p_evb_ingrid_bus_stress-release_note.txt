@@ -26,7 +26,7 @@ Note:
     1. The real stress count is [loop time] x 10:
        with loop time 1, each device is accessed 10 times.
     2. Run it on an F0P EVB or Ingrid board.
-    3. The system must be powered on.
+    3. The script powers on the system (CPLD 0x38) before the stress.
     4. Make the script executable with chmod before running it.
 
 Feature:
